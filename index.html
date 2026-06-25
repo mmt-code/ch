@@ -431,7 +431,7 @@ header{border-bottom:1px solid rgb(var(--border));background:rgb(var(--canvas)/.
         </div>
       </div>
       <div class="chart-toggles">
-        <button class="chart-toggle active" data-series="price"><span class="toggle-dot" style="background:rgb(var(--sky))"></span>Price</button>
+        
         <button class="chart-toggle active" data-series="revenue"><span class="toggle-dot" style="background:rgb(var(--gold))"></span>Revenue</button>
         <button class="chart-toggle" data-series="netincome"><span class="toggle-dot" style="background:rgb(var(--sage))"></span>Net Income</button>
         <button class="chart-toggle" data-series="fcf"><span class="toggle-dot" style="background:rgb(var(--lavender))"></span>FCF</button>
@@ -665,7 +665,7 @@ async function fetchStockData(ticker){
     fh('/stock/recommendation',{symbol:ticker}),
     fh('/stock/peers',{symbol:ticker}),
     fh('/stock/insider-transactions',{symbol:ticker}),
-    fh('/stock/candle',{symbol:ticker,resolution:'W',from:fromTs10y,to:toTs}).catch(()=>({s:'no_data'})),
+    Promise.resolve(null), // candle removed (403 on free plan)
   ]);
 
   const p   = prR.value||{};
@@ -676,12 +676,10 @@ async function fetchStockData(ticker){
   const recArr  = Array.isArray(recR.value)?recR.value:[];
   const peerArr = Array.isArray(peersR.value)?peersR.value:[];
   const insData = insR.value||{};
-  const candle  = candleR.value?.s==='ok'?candleR.value:null;
-
-  // ── Price history ──────────────────────────────────────────────────────────
-  const priceHist=candle?candle.t.map((t,i)=>({
-    date:new Date(t*1000).toISOString().slice(0,10),close:candle.c[i]
-  })):[];
+  // Candle not available on free plan — build synthetic price history
+  // Method: use EPS × trailing PE to estimate historical price per fiscal year
+  // This gives a rough valuation-based price series for charting trends
+  // priceHist is populated after XBRL parse below
 
   // ── Financials from /stock/financials-reported (XBRL, free tier) ──────────
   // Each report: {year, quarter, form, startDate, endDate, report:{ic:[],bs:[],cf:[]}}
@@ -742,6 +740,29 @@ async function fetchStockData(ticker){
     return capex != null ? ops - Math.abs(capex) : ops;
   });
   const years = reports.map(r => String(r.year || r.endDate?.slice(0,4) || '').slice(0,4)).filter(Boolean);
+
+  // Synthetic price history: EPS × trailing PE (rough historical price estimate)
+  // For charting trend direction, not precise valuation
+  // Falls back to just current price for current year
+  const priceHist = (() => {
+    const hist = [];
+    for (let i = 0; i < years.length; i++) {
+      const yr = years[i];
+      const eps = epsH[i];
+      // Use current PE as rough proxy (better than nothing)
+      const peEst = safe(met['peBasicExclExtraTTM']||met['peTTM']||met['pe']);
+      const isLatest = i === years.length - 1;
+      if (isLatest && q.c) {
+        hist.push({date: yr+'-12-31', close: q.c});
+      } else if (eps != null && peEst && eps > 0) {
+        // Discount PE back by rough market multiple compression
+        const yearsBack = years.length - 1 - i;
+        const peAdj = Math.max(5, peEst * Math.pow(0.97, yearsBack));
+        hist.push({date: yr+'-12-31', close: parseFloat((eps * peAdj).toFixed(2))});
+      }
+    }
+    return hist;
+  })();
 
   const gmH = revH.map((r,i) => r && grossH[i]!=null ? grossH[i]/r : null);
   const nmH = revH.map((r,i) => r && niH[i]!=null    ? niH[i]/r    : null);
@@ -1112,17 +1133,17 @@ Respond ONLY in this exact format (no extra text):
 
 async function renderThesisCard(d){
   const prompt=buildThesisPrompt(d);
-  window._thesisPrompt=prompt;
+  window._thesisPrompt=prompt; // set synchronously before any async
   const ak=CFG.anthropicKey;
 
   $('thesis-card').innerHTML=`
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;flex-wrap:wrap">
       <div>
         <span style="font-size:10px;text-transform:uppercase;letter-spacing:.18em;font-weight:500;color:rgb(var(--lavender))">Bull / Bear Thesis</span>
-        <p style="font-size:11px;color:rgb(var(--ink-subtle));margin-top:2px" id="thesis-subtitle">${ak?'Generating with Claude AI…':'Paste prompt into Claude, ChatGPT, or Gemini'}</p>
+        <p style="font-size:11px;color:rgb(var(--ink-subtle));margin-top:2px" id="thesis-subtitle">${ak?'Generating with Claude AI…':'AI-powered analysis — copy prompt below'}</p>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button class="btn btn-ghost btn-sm" onclick="copyThesisPrompt()" id="copy-prompt-btn">⎘ Copy Prompt</button>
+        <button class="btn btn-gold btn-sm" onclick="copyThesisPrompt()" id="copy-prompt-btn">⎘ Copy Prompt</button>
         <button class="btn btn-ghost btn-sm" onclick="openInClaude()">Claude ↗</button>
         <button class="btn btn-ghost btn-sm" onclick="openInChatGPT()">ChatGPT ↗</button>
         <button class="btn btn-ghost btn-sm" onclick="openInGemini()">Gemini ↗</button>
@@ -1131,13 +1152,14 @@ async function renderThesisCard(d){
     <div class="thesis-grid" id="thesis-grid-inner">
       <div class="thesis-box" style="background:rgb(var(--sage)/.08)">
         <p class="thesis-label" style="color:rgb(var(--sage-text))">Bull Thesis</p>
-        <p class="thesis-text" id="thesis-bull" style="color:rgb(var(--ink-subtle));font-style:italic;font-size:11px">${ak?'Generating…':'Copy prompt → paste into AI → use button below'}</p>
+        <p class="thesis-text" id="thesis-bull" style="color:rgb(var(--ink-subtle));font-style:italic;font-size:11px">${ak?'Generating…':'—'}</p>
       </div>
       <div class="thesis-box" style="background:rgb(var(--terracotta)/.07)">
         <p class="thesis-label" style="color:rgb(var(--terracotta))">Bear Thesis</p>
-        <p class="thesis-text" id="thesis-bear" style="color:rgb(var(--ink-subtle));font-style:italic;font-size:11px">${ak?'Generating…':'Paste AI response using the button below'}</p>
+        <p class="thesis-text" id="thesis-bear" style="color:rgb(var(--ink-subtle));font-style:italic;font-size:11px">${ak?'Generating…':'—'}</p>
       </div>
     </div>
+
     <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <button class="btn btn-ghost btn-sm" onclick="showPasteArea()" id="paste-toggle-btn">⬇ Paste AI Response</button>
     </div>
@@ -1166,13 +1188,12 @@ async function renderThesisCard(d){
       const rm=raw.match(/\*?\*?Bear\s*Thesis\*?\*?[\s\S]*/i);
       if(bm)bull=bm[0].replace(/\*?\*?Bull\s*Thesis\*?\*?/i,'').replace(/\*\*/g,'').trim();
       if(rm)bear=rm[0].replace(/\*?\*?Bear\s*Thesis\*?\*?/i,'').replace(/\*\*/g,'').trim();
-      if($('thesis-bull'))$('thesis-bull').textContent=bull||raw;
-      if($('thesis-bear'))$('thesis-bear').textContent=bear||'—';
+      if($('thesis-bull')){$('thesis-bull').textContent=bull||raw;$('thesis-bull').style.fontStyle='normal';$('thesis-bull').style.color='';}
+      if($('thesis-bear')){$('thesis-bear').textContent=bear||'—';$('thesis-bear').style.fontStyle='normal';$('thesis-bear').style.color='';}
       if($('thesis-subtitle'))$('thesis-subtitle').textContent='Generated by Claude AI';
     }catch(e){
       console.warn('Thesis auto-gen failed:',e);
-      if($('thesis-subtitle'))$('thesis-subtitle').textContent='Auto-gen failed — copy prompt manually';
-      if($('thesis-bull'))$('thesis-bull').textContent='Set your Anthropic API key in Settings to auto-generate, or copy the prompt above.';
+      if($('thesis-subtitle'))$('thesis-subtitle').textContent='Auto-gen failed — copy prompt above';
     }
   }
 }
@@ -1273,10 +1294,7 @@ function buildChart(){
   if(active.has('netincome'))ds.push({type:'bar',label:'Net Income',data:niArr,backgroundColor:'rgba(127,169,120,.6)',borderRadius:3,yAxisID:'yL',order:4});
   if(active.has('fcf'))ds.push({type:'line',label:'FCF',data:fcfArr,borderColor:C.lavender,borderWidth:2,fill:false,pointRadius:3,pointBackgroundColor:C.lavender,tension:.3,yAxisID:'yL',order:2,spanGaps:true});
   if(active.has('netmargin'))ds.push({type:'line',label:'Net Margin %',data:nmArr,borderColor:C.coral,borderWidth:2,borderDash:[5,3],fill:false,pointRadius:3,pointBackgroundColor:C.coral,tension:.3,yAxisID:'yR',order:1,spanGaps:true});
-  const validP=prices.filter(v=>v!=null);
-  const pMin=validP.length?Math.min(...validP)*.85:0;
-  const pMax=validP.length?Math.max(...validP)*1.1:100;
-  if(active.has('price'))ds.push({type:'line',label:'Price',data:prices,borderColor:C.sky,borderWidth:2,fill:false,pointRadius:prices.map(v=>v!=null?4:0),pointBackgroundColor:C.sky,tension:.3,yAxisID:'yP',order:0,spanGaps:true});
+  // price series removed — candle not available on free plan
   STATE.mainChart=new Chart(ctx,{
     data:{labels:years,datasets:ds},
     options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},
@@ -1286,7 +1304,7 @@ function buildChart(){
         x:{grid:{color:'rgba(46,44,41,.5)'},ticks:{color:C.inkS,font:{size:10}},border:{color:'rgba(46,44,41,.5)'}},
         yL:{type:'linear',position:'left',grid:{color:'rgba(46,44,41,.5)'},ticks:{color:C.inkS,font:{size:10},callback:v=>`$${v}B`},border:{display:false},display:ds.some(d=>d.yAxisID==='yL')},
         yR:{type:'linear',position:'right',grid:{display:false},ticks:{color:C.inkS,font:{size:10},callback:v=>`${v.toFixed(0)}%`},border:{display:false},display:active.has('netmargin')},
-        yP:{type:'linear',position:'right',grid:{display:false},min:pMin,max:pMax,ticks:{color:C.sky,font:{size:10},callback:v=>`$${v.toFixed(0)}`},border:{display:false},display:active.has('price')}
+
       }
     }
   });
